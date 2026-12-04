@@ -257,28 +257,68 @@ const PRZYPAL_REGEX = /biedronk|lidl|dino|kaufland|auch|carrefour|netto|aldi|pep
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter'
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter'
 ];
+
+/* Zamienia dowolny błąd (w tym surowe komunikaty przeglądarek, np. Safari
+   "The string did not match the expected pattern") na czytelny komunikat PL. */
+function friendlyMapError(e, ctx){
+  const raw = String((e && e.message) || e || '');
+  if(e && typeof e.code === 'number' && e.code >= 1 && e.code <= 3 && /** GeolocationPositionError **/ ('PERMISSION_DENIED' in e)){
+    if(e.code === 1) return 'Brak zgody na lokalizację. Włącz GPS dla tej strony w ustawieniach przeglądarki i spróbuj ponownie.';
+    if(e.code === 2) return 'Nie można ustalić Twojej pozycji. Sprawdź, czy GPS jest włączony, i spróbuj ponownie.';
+    return 'GPS nie odpowiedział na czas. Wyjdź w miejsce z lepszym zasięgiem i spróbuj ponownie.';
+  }
+  if(e && e.name === 'AbortError') return 'Serwer map nie odpowiedział na czas. Spróbuj ponownie za chwilę.';
+  if(/did not match the expected pattern|JSON|Unexpected token|Unexpected end|SyntaxError|is not valid/i.test(raw) || (e && e.name === 'SyntaxError'))
+    return 'Serwer map zwrócił nieprawidłową odpowiedź (prawdopodobnie jest przeciążony). Spróbuj ponownie za chwilę lub zmniejsz promień wyszukiwania.';
+  if(/Failed to fetch|NetworkError|Load failed|network|offline/i.test(raw) || (typeof navigator !== 'undefined' && navigator.onLine === false))
+    return 'Brak połączenia z internetem lub serwerem map. Sprawdź zasięg i spróbuj ponownie.';
+  if(/^Serwer map|^Wszystkie serwery/.test(raw)) return 'Serwery map są chwilowo przeciążone. Spróbuj ponownie za chwilę lub zmniejsz promień wyszukiwania.';
+  if(/^Brak /.test(raw)) return raw;
+  return (ctx || 'Wystąpił błąd wyszukiwania') + '. Spróbuj ponownie za chwilę.';
+}
 
 async function fetchOverpassWithFallback(query){
   let lastErr = null;
   for(const url of OVERPASS_ENDPOINTS){
+    let timer = null;
     try{
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      if(ctrl) timer = setTimeout(() => ctrl.abort(), 35000);
       const res = await fetch(url, {
         method: 'POST',
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: 'data=' + encodeURIComponent(query)
+        headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
+        body: 'data=' + encodeURIComponent(query),
+        signal: ctrl ? ctrl.signal : undefined
       });
+      // Czytamy jako tekst: Overpass przy przeciążeniu potrafi odpowiedzieć XML/HTML,
+      // a res.json() w Safari rzuca wtedy "The string did not match the expected pattern".
+      const txt = await res.text();
       if(!res.ok){
-        lastErr = new Error(`Serwer ${new URL(url).hostname} zwr\u00f3ci\u0142 status ${res.status}`);
+        lastErr = new Error('Serwer map ' + new URL(url).hostname + ' zwrócił błąd ' + res.status + '.');
         continue;
       }
-      return await res.json();
+      let data = null;
+      try{ data = JSON.parse(txt); }catch(pe){ data = null; }
+      if(!data || typeof data !== 'object' || !Array.isArray(data.elements)){
+        lastErr = new Error('Serwer map ' + new URL(url).hostname + ' zwrócił nieprawidłową odpowiedź.');
+        continue;
+      }
+      // Przy timeoucie po stronie serwera Overpass zwraca 200 + pustą listę i "remark"
+      if(!data.elements.length && typeof data.remark === 'string' && /runtime error|timed out|out of memory/i.test(data.remark)){
+        lastErr = new Error('Serwer map ' + new URL(url).hostname + ' jest przeciążony.');
+        continue;
+      }
+      return data;
     }catch(e){
       lastErr = e;
+    }finally{
+      if(timer) clearTimeout(timer);
     }
   }
-  throw lastErr || new Error('Wszystkie serwery map s\u0105 chwilowo przeci\u0105\u017cone.');
+  throw lastErr || new Error('Wszystkie serwery map są chwilowo przeciążone.');
 }
 
 /* ===== ZOPTYMALIZOWANE WYSZUKIWANIE SPOT\u00d3W (ZAWSZE ZNAJDZIE WYNIK) ===== */
@@ -875,7 +915,7 @@ const A = {
     }
 
     try{
-      if(!S.userLat || !S.userLon){
+      if(!Number.isFinite(S.userLat) || !Number.isFinite(S.userLon)){
         const pos = await new Promise((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, {
             enableHighAccuracy: true,
@@ -904,7 +944,7 @@ const A = {
       render();
     }catch(e){
       S.placesLoading = false;
-      S.placesError = e.message || 'Chwilowe przeci\u0105\u017cenie map \u2013 spr\u00f3buj ponownie.';
+      S.placesError = friendlyMapError(e, 'Nie uda\u0142o si\u0119 wyszuka\u0107 spot\u00f3w');
       render();
     }
   },
@@ -922,7 +962,7 @@ const A = {
     }
 
     try{
-      if(!S.userLat || !S.userLon){
+      if(!Number.isFinite(S.userLat) || !Number.isFinite(S.userLon)){
         const pos = await new Promise((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, {
             enableHighAccuracy: true,
@@ -941,7 +981,7 @@ const A = {
       render();
     }catch(e){
       S.tracksLoading = false;
-      S.tracksError = e.message || 'B\u0142\u0105d wyszukiwania trasy. Spr\u00f3buj ponownie.';
+      S.tracksError = friendlyMapError(e, 'Nie uda\u0142o si\u0119 wyszuka\u0107 tras');
       render();
     }
   },
