@@ -2363,36 +2363,141 @@ ${MT.rec?`<button class="btn red" onclick="MT.stopRec()">■ STOP I ZAPISZ</butt
   const oR=render;render=function(){oR();try{MT.draw()}catch(e){}};
 })();
 /* ===================================================================
-   WARSTWA AI v2 – realna ocena spotów i tras
+   WARSTWA AI v3 – Gemini (AIza...) + Anthropic (sk-ant-...) + fallback
    1) Algorytm (zawsze działa, bez klucza): dane OSM + liczba budynków wokół
       + punktacja izolacji / nawierzchni / rozmiaru.
-   2) Ranking modelem Claude (opcjonalnie): użytkownik wkleja WŁASNY klucz API
-      Anthropic. Klucz zostaje w localStorage tego urządzenia i jest wysyłany
-      wyłącznie na https://api.anthropic.com. Każdy błąd AI => automatyczny
-      powrót do wyników algorytmu (nigdy pusty ekran).
+   2) Ranking modelem AI (opcjonalnie): wspiera klucze Google Gemini
+      (AIza...) oraz Anthropic Claude (sk-ant-...) z wyborem dostawcy i modelu.
+      Klucz zostaje wyłącznie w localStorage tego urządzenia. Każdy błąd AI
+      => automatyczny powrót do wyników algorytmu (nigdy pusty ekran).
    =================================================================== */
 const AIX = {
-  key: LS.g('bl_ai_key', ''),
-  model: LS.g('bl_ai_model', 'claude-sonnet-5-5'),
-  status: '',
-  MODELS: {
-    'claude-sonnet-5-5': 'Sonnet 5.5 (szybki)',
-    'claude-opus-5-5': 'Opus 5.5 (najdokładniejszy)'
+  provider: LS.g('bl_ai_provider', 'gemini'),
+  keys: {
+    gemini: LS.g('bl_ai_key_gemini', LS.g('bl_ai_key', '')),
+    anthropic: LS.g('bl_ai_key_anthropic', LS.g('bl_ai_key', ''))
   },
-  on(){ return typeof this.key === 'string' && /^sk-ant-[\w-]{20,}$/.test(this.key); },
-  label(){ return this.MODELS[this.model] || this.model; }
+  models: {
+    gemini: LS.g('bl_ai_model_gemini', 'gemini-4-hydrogen'),
+    anthropic: LS.g('bl_ai_model_anthropic', 'claude-sonnet-5-5')
+  },
+  status: '',
+  PROVIDERS: {
+    gemini: {
+      name: 'Google Gemini',
+      keyHint: 'AIza...',
+      endpointHint: 'generativelanguage.googleapis.com',
+      models: {
+        'gemini-4-hydrogen': 'Gemini 4 Hydrogen (szybki)',
+        'gemini-2.5-flash': 'Gemini 2.5 Flash (darmowy limit)',
+        'gemini-2.5-pro': 'Gemini 2.5 Pro (dokładny)'
+      }
+    },
+    anthropic: {
+      name: 'Anthropic Claude',
+      keyHint: 'sk-ant-...',
+      endpointHint: 'api.anthropic.com',
+      models: {
+        'claude-sonnet-5-5': 'Sonnet 5.5 (szybki)',
+        'claude-opus-5-5': 'Opus 5.5 (najdokładniejszy)'
+      }
+    }
+  },
+  key(p){
+    const prov = p || this.provider;
+    return this.keys[prov] || '';
+  },
+  validKey(k, p){
+    const prov = p || this.provider;
+    if(typeof k !== 'string') return false;
+    const t = k.trim();
+    if(prov === 'gemini') return /^AIza[\w-]{20,}$/.test(t);
+    if(prov === 'anthropic') return /^sk-ant-[\w-]{20,}$/.test(t);
+    return false;
+  },
+  on(){ return this.validKey(this.key(), this.provider); },
+  modelName(p){
+    const prov = p || this.provider;
+    const defs = this.PROVIDERS[prov].models;
+    const cur = this.models[prov];
+    return defs[cur] ? cur : Object.keys(defs)[0];
+  },
+  label(p){
+    const prov = p || this.provider;
+    const m = this.modelName(prov);
+    return (this.PROVIDERS[prov].models[m] || m);
+  },
+  fullLabel(){
+    return this.PROVIDERS[this.provider].name + ' · ' + this.label();
+  }
 };
-if(!AIX.MODELS[AIX.model]) AIX.model = 'claude-sonnet-5-5';
+if(!AIX.PROVIDERS[AIX.provider]) AIX.provider = 'gemini';
+if(!AIX.validKey(AIX.keys.gemini, 'gemini')) AIX.keys.gemini = '';
+if(!AIX.validKey(AIX.keys.anthropic, 'anthropic')) AIX.keys.anthropic = '';
+AIX.models.gemini = AIX.modelName('gemini');
+AIX.models.anthropic = AIX.modelName('anthropic');
 
 function aiErrText(e){
   const m = String((e && e.message) || e || '');
   if(e && e.name === 'AbortError') return 'przekroczono czas odpowiedzi.';
-  if(/Failed to fetch|Load failed|NetworkError/i.test(m)) return 'brak połączenia z api.anthropic.com.';
+  if(/Failed to fetch|Load failed|NetworkError/i.test(m)) return 'brak połączenia z ' + AIX.PROVIDERS[AIX.provider].endpointHint + '.';
   if(/^AI:/.test(m)) return m.replace(/^AI:\s*/, '');
   return 'nieoczekiwany błąd odpowiedzi.';
 }
 
-async function aiCall(system, user){
+async function aiCallGemini(system, user, model){
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(AIX.key('gemini'));
+  const genCfg = {
+    temperature: 0.2,
+    responseMimeType: 'application/json'
+  };
+  if(/hydrogen/i.test(model)){
+    genCfg.thinkingConfig = { thinkingLevel: 'low' };
+  }
+  const body = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: user }] }],
+    generationConfig: genCfg
+  };
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
+  let res, txt;
+  try{
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    txt = await res.text();
+  }finally{ if(timer) clearTimeout(timer); }
+
+  let j = null;
+  try{ j = JSON.parse(txt); }catch(e){ j = null; }
+  if(!res.ok){
+    const st = res.status;
+    const errMsg = (j && j.error && j.error.message) || '';
+    if(st === 400 && /API_KEY_INVALID|key.*invalid/i.test(errMsg)) throw new Error('AI: klucz Gemini odrzucony (400). Sprawdź klucz AIza...');
+    if(st === 401) throw new Error('AI: klucz Gemini odrzucony (401). Sprawdź klucz.');
+    if(st === 403) throw new Error('AI: brak uprawnień dla klucza Gemini (403).');
+    if(st === 404) throw new Error('AI: model Gemini niedostępny (404). Zmień model.');
+    if(st === 429) throw new Error('AI: przekroczony limit darmowej puli Gemini (429). Spróbuj za chwilę lub zmień model.');
+    if(st === 400) throw new Error('AI: zapytanie odrzucone przez Gemini (400).');
+    if(st >= 500) throw new Error('AI: usługa Gemini chwilowo niedostępna (' + st + ').');
+    throw new Error('AI: błąd Gemini ' + st + '.');
+  }
+  const parts = (j && Array.isArray(j.candidates) && j.candidates[0] && j.candidates[0].content && Array.isArray(j.candidates[0].content.parts))
+    ? j.candidates[0].content.parts : [];
+  const out = parts
+    .filter(p => p && !p.thought && typeof p.text === 'string')
+    .map(p => p.text).join('') ||
+    parts.filter(p => p && typeof p.text === 'string').map(p => p.text).join('');
+  if(!out.trim()) throw new Error('AI: pusta odpowiedź modelu Gemini.');
+  return out;
+}
+
+async function aiCallAnthropic(system, user, model){
   const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
   let res, txt;
@@ -2401,12 +2506,12 @@ async function aiCall(system, user){
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-api-key': AIX.key,
+        'x-api-key': AIX.key('anthropic'),
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true'
       },
       body: JSON.stringify({
-        model: AIX.model,
+        model,
         max_tokens: 3000,
         system,
         messages: [{role: 'user', content: user}]
@@ -2433,6 +2538,13 @@ async function aiCall(system, user){
     .map(b => b.text).join('');
   if(!out.trim()) throw new Error('AI: pusta odpowiedź modelu.');
   return out;
+}
+
+async function aiCall(system, user){
+  const prov = AIX.provider;
+  const model = AIX.modelName(prov);
+  if(prov === 'gemini') return aiCallGemini(system, user, model);
+  return aiCallAnthropic(system, user, model);
 }
 
 function aiParseRanking(text, idSet){
@@ -2518,7 +2630,7 @@ async function aiAnnotate(kind, list, compactFn, heurFn){
     try{
       const m = await aiRankItems(kind, list.map(compactFn));
       list.forEach(x => { const r = m.get(String(x.id)); if(r){ x.aiScore = r.score; x.aiNote = r.note; } });
-      AIX.status = 'AI ' + AIX.label() + ': oceniono ' + m.size + ' z ' + list.length + '.';
+      AIX.status = 'AI ' + AIX.fullLabel() + ': oceniono ' + m.size + ' z ' + list.length + '.';
     }catch(e){
       AIX.status = 'AI niedostępne – ' + aiErrText(e) + ' Pokazuję wyniki algorytmu.';
     }
@@ -2560,35 +2672,78 @@ async function aiAnnotate(kind, list, compactFn, heurFn){
 }
 
 /* ---- UI: karta ustawień AI + akcje ---- */
-A.aiSetKey = function(){
-  const v = prompt('Wklej własny klucz API Anthropic (sk-ant-...). Zostaje tylko na tym urządzeniu i jest wysyłany wyłącznie do api.anthropic.com.', '');
-  if(v === null) return;
-  const k = String(v).trim();
-  if(!/^sk-ant-[\w-]{20,}$/.test(k)){ AIX.status = 'Niepoprawny format klucza (powinien zaczynać się od sk-ant-).'; render(); return; }
-  AIX.key = k; LS.s('bl_ai_key', k);
-  AIX.status = 'Klucz zapisany. Uruchom wyszukiwanie ponownie, aby AI ocenił wyniki.';
+A.aiProvider = function(p){
+  if(!AIX.PROVIDERS[p]) return;
+  AIX.provider = p;
+  LS.s('bl_ai_provider', p);
+  AIX.models[p] = AIX.modelName(p);
+  LS.s('bl_ai_model_' + p, AIX.models[p]);
+  AIX.status = 'Dostawca: ' + AIX.PROVIDERS[p].name + ' · model: ' + AIX.label(p) + '.';
   render();
 };
-A.aiClear = function(){ AIX.key = ''; LS.s('bl_ai_key', ''); AIX.status = 'Klucz usunięty z tego urządzenia.'; render(); };
-A.aiModel = function(){
-  const ks = Object.keys(AIX.MODELS);
-  AIX.model = ks[(ks.indexOf(AIX.model) + 1) % ks.length];
-  LS.s('bl_ai_model', AIX.model);
-  AIX.status = 'Model: ' + AIX.label() + '.';
+A.aiSetKey = function(){
+  const prov = AIX.provider;
+  const info = AIX.PROVIDERS[prov];
+  const v = prompt('Wklej własny klucz API ' + info.name + ' (' + info.keyHint + '). Zostaje tylko na tym urządzeniu i jest wysyłany wyłącznie do ' + info.endpointHint + '.', AIX.key(prov));
+  if(v === null) return;
+  const k = String(v).trim();
+  if(!AIX.validKey(k, prov)){
+    AIX.status = 'Niepoprawny format klucza dla ' + info.name + ' (oczekiwany format: ' + info.keyHint + ').';
+    render();
+    return;
+  }
+  AIX.keys[prov] = k;
+  LS.s('bl_ai_key_' + prov, k);
+  AIX.status = 'Klucz ' + info.name + ' zapisany. Uruchom wyszukiwanie ponownie, aby AI ocenił wyniki.';
+  render();
+};
+A.aiClear = function(){
+  const prov = AIX.provider;
+  AIX.keys[prov] = '';
+  LS.s('bl_ai_key_' + prov, '');
+  AIX.status = 'Klucz ' + AIX.PROVIDERS[prov].name + ' usunięty z tego urządzenia.';
+  render();
+};
+A.aiModel = function(modelId){
+  const prov = AIX.provider;
+  const defs = AIX.PROVIDERS[prov].models;
+  const ks = Object.keys(defs);
+  if(modelId && defs[modelId]){
+    AIX.models[prov] = modelId;
+  }else{
+    const cur = AIX.modelName(prov);
+    AIX.models[prov] = ks[(ks.indexOf(cur) + 1) % ks.length];
+  }
+  LS.s('bl_ai_model_' + prov, AIX.models[prov]);
+  AIX.status = 'Model: ' + AIX.label(prov) + '.';
   render();
 };
 
 function aiCard(){
+  const prov = AIX.provider;
+  const info = AIX.PROVIDERS[prov];
   const on = AIX.on();
+  const curModel = AIX.modelName(prov);
+  const modelBtns = Object.entries(info.models).map(([id, lbl]) =>
+    `<button onclick="A.aiModel('${id}')" class="${id === curModel ? 'on' : ''}" style="flex:1;font-size:12px;padding:8px 6px">${esc(lbl.split(' (')[0])}</button>`
+  ).join('');
   return `<div class=fr style="--c:#B388FF;padding:10px 14px">
     <b style="color:#B388FF">\u{1F916} ASYSTENT AI</b>
+    <div class=pills style="margin:8px 0 6px">
+      <button onclick="A.aiProvider('gemini')" class="${prov === 'gemini' ? 'on' : ''}" style="flex:1;font-size:13px;padding:8px">GEMINI</button>
+      <button onclick="A.aiProvider('anthropic')" class="${prov === 'anthropic' ? 'on' : ''}" style="flex:1;font-size:13px;padding:8px">CLAUDE</button>
+    </div>
+    <small style="color:#b8b8d0;margin:4px 0 6px">Wybierz model (${esc(info.name)}):</small>
+    <div class=pills style="margin-bottom:8px;flex-wrap:wrap">
+      ${modelBtns}
+    </div>
     <p style="margin:6px 0;color:#ccc;font-size:12px">${on
-      ? 'Aktywny \u00b7 model: <b>' + esc(AIX.label()) + '</b>'
-      : 'Wy\u0142\u0105czony \u2013 wyniki liczy algorytm (izolacja od zabudowy, nawierzchnia, rozmiar). Dodaj w\u0142asny klucz API Anthropic, aby model Claude ocenia\u0142 i rankingowa\u0142 wyniki.'}</p>
+      ? 'Aktywny klucz (' + esc(info.keyHint) + ') \u00b7 model: <b>' + esc(AIX.label(prov)) + '</b>'
+      : 'Brak klucza ' + esc(info.name) + ' (' + esc(info.keyHint) + ') \u2013 wyniki liczy algorytm. Dodaj klucz, aby AI ocenia\u0142 i rankingowa\u0142 wyniki.'}</p>
     ${AIX.status ? `<p style="margin:6px 0;color:#FFD400;font-size:12px">${esc(AIX.status)}</p>` : ''}
     <div class=pills>
       <button onclick="A.aiSetKey()" style="flex:1">${on ? 'ZMIE\u0143 KLUCZ' : '\u{1F511} DODAJ KLUCZ'}</button>
-      ${on ? `<button onclick="A.aiModel()" style="flex:1">MODEL</button><button onclick="A.aiClear()" style="flex:1;color:#FF1744">USU\u0143</button>` : ''}
+      ${on ? `<button onclick="A.aiClear()" style="flex:1;color:#FF1744">USU\u0143</button>` : ''}
     </div>
     <small style="color:#889;display:block;margin-top:6px">Zawsze sprawd\u017a zgod\u0119 zarz\u0105dcy terenu i przepisy \u2013 AI nie zna lokalnych zakaz\u00f3w ani w\u0142asno\u015bci gruntu.</small>
   </div>`;
