@@ -2385,7 +2385,7 @@ const AIX = {
   PROVIDERS: {
     gemini: {
       name: 'Google Gemini',
-      keyHint: 'AIza...',
+      keyHint: 'AIza... lub AQ....',
       endpointHint: 'generativelanguage.googleapis.com',
       models: {
         'gemini-4-hydrogen': 'Gemini 4 Hydrogen (szybki)',
@@ -2411,7 +2411,7 @@ const AIX = {
     const prov = p || this.provider;
     if(typeof k !== 'string') return false;
     const t = k.trim();
-    if(prov === 'gemini') return /^AIza[\w-]{20,}$/.test(t);
+    if(prov === 'gemini') return /^(AIza|AQ\.)[\w.-]{20,}$/.test(t);
     if(prov === 'anthropic') return /^sk-ant-[\w-]{20,}$/.test(t);
     return false;
   },
@@ -2478,7 +2478,7 @@ async function aiCallGemini(system, user, model){
   if(!res.ok){
     const st = res.status;
     const errMsg = (j && j.error && j.error.message) || '';
-    if(st === 400 && /API_KEY_INVALID|key.*invalid/i.test(errMsg)) throw new Error('AI: klucz Gemini odrzucony (400). Sprawdź klucz AIza...');
+    if(st === 400 && /API_KEY_INVALID|key.*invalid/i.test(errMsg)) throw new Error('AI: klucz Gemini odrzucony (400). Sprawdź klucz AIza... / AQ....');
     if(st === 401) throw new Error('AI: klucz Gemini odrzucony (401). Sprawdź klucz.');
     if(st === 403) throw new Error('AI: brak uprawnień dla klucza Gemini (403).');
     if(st === 404) throw new Error('AI: model Gemini niedostępny (404). Zmień model.');
